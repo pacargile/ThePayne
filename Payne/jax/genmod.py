@@ -25,8 +25,33 @@ class GenMod(object):
         self.verbose = kwargs.get('verbose',False)
         
     def _initspecnn(self,nnpath=None,**kwargs):
+        """
+        Initialize the spectral NN.
+
+        nnpath : the NN file, or (FlxEm) a directory holding
+            cwc_{cwcversion}_{nntype}_{setup}_{nnversion}.h5
+        nntype (or NNtype) : architecture, e.g. 'FlxEm'
+        cwcversion : CWC grid the NN was trained on, e.g. 'v3.0'
+        nnversion  : training run of the NN, e.g. 'v1'
+        setup      : instrument setup, e.g. 'APOGEE_R25000_15100-17000';
+            only used to find the file when nnpath is a directory
+
+        With a file, cwcversion and nnversion are optional and are checked
+        against the file when given. These tags are separate from the ones
+        given to _initphotnn. Afterwards:
+
+        self.sNNtype, self.scwcversion, self.snnversion : tags of the model
+        self.specextrapars : labels the NN takes besides Teff, logg, FeH,
+            aFe and vmic, as the genspec keywords that set them
+            (['Y', 'alpha_mlt'] for CWC v3.0, [] for CWC v2.0)
+        self.specpars : names of the genspec pars before the pc terms
+        """
         from .fitutils import polycalc
         
+        self.scwcversion = None
+        self.snnversion = None
+        self.specextrapars = []
+
         self.sNNtype = kwargs.get('nntype',kwargs.get('NNtype',None))
         if self.sNNtype is None:
             self.sNNtype = 'LinNet'
@@ -48,11 +73,45 @@ class GenMod(object):
                 self.PP = PayneSpecPredict(nnpath=nnpath,Cnnpath=Cnnpath,NNtype=self.sNNtype)
         elif _avrv_spec_layout(self.sNNtype):
             from .predictspec import PayneSpecPredictNew
-            self.PP = PayneSpecPredictNew(nnpath=nnpath,nntype=self.sNNtype)
+            self.PP = PayneSpecPredictNew(
+                nnpath=nnpath,nntype=self.sNNtype,
+                cwcversion=kwargs.get('cwcversion',None),
+                nnversion=kwargs.get('nnversion',None),
+                setup=kwargs.get('setup',None),
+                )
+            self.scwcversion = self.PP.cwcversion
+            self.snnversion = self.PP.nnversion
+            # labels the NN takes beyond [Teff, logg, FeH, aFe, vmic], read
+            # from the NN file; they are genspec keywords
+            from .specNN import SPEC_LABEL_KWARGS
+            self.specextrapars = [SPEC_LABEL_KWARGS.get(kk,kk) for kk in self.PP.extrapars]
+
+            print(f"[ThePayne] Initialized spectral NN with:")
+            print(f"[ThePayne] type: {self.sNNtype}, cwcversion: {self.scwcversion}, nnversion: {self.snnversion}")
+            print(f"[ThePayne] input labels: {self.PP.modpars}")
+            print(f"[ThePayne] file: {self.PP.nnpath}")
         else:
             raise IOError('NNtype not recognized')
 
+        # names of the genspec pars, before the pc terms
+        self.specpars = ['Teff','logg','FeH','aFe','vrad','vrot','vmic','inst_R']
+        if _avrv_spec_layout(self.sNNtype):
+            self.specpars += ['Av','Rv']
+
     def _initphotnn(self, filterarray, nnpath=None, **kwargs):
+        """
+        Initialize the photometric NNs in the directory nnpath.
+
+        nntype (or NNtype) : architecture, e.g. 'MLP_v2'
+        cwcversion : CWC grid the NNs were trained on, e.g. 'v2.0'
+        nnversion  : training run of the NNs, e.g. 'v5'
+
+        These tags are separate from the ones given to _initspecnn.
+        Afterwards self.pNNtype, self.pcwcversion and self.pnnversion are
+        the tags of the loaded NNs.
+        """
+        self.pcwcversion = None
+        self.pnnversion = None
         self.filterarray = filterarray
         self.pNNtype = kwargs.get('nntype', kwargs.get('NNtype', "LinNet"))
 
@@ -62,8 +121,11 @@ class GenMod(object):
                 usebands=self.filterarray, nnpath=nnpath,
             )
         elif self.pNNtype in ('MLP_v0', 'MLP_v1', 'MLP_v2'):
-            self.cwcversion = kwargs.get('cwcversion','v1.0')
-            self.nnversion = kwargs.get('nnversion',None)
+            self.pcwcversion = kwargs.get('cwcversion','v1.0')
+            self.pnnversion = kwargs.get('nnversion',None)
+            # older names of the photometric tags
+            self.cwcversion = self.pcwcversion
+            self.nnversion = self.pnnversion
             from .predictsed import PayneSEDPredict
             self.fppsed = PayneSEDPredict(
                 usesys=self.filterarray, nnpath=nnpath, nntype=self.pNNtype,
@@ -75,7 +137,7 @@ class GenMod(object):
             raise IOError('NNtype not recognized')
 
         print(f"[ThePayne] Initialized photometric NN with:")
-        print(f"[ThePayne] type: {self.pNNtype}")
+        print(f"[ThePayne] type: {self.pNNtype}, cwcversion: {self.pcwcversion}, nnversion: {self.pnnversion}")
         print(f"[ThePayne] filters {self.filterarray}")
         print(f"[ThePayne] files: {self.fppsed.flist}")
 
@@ -83,13 +145,22 @@ class GenMod(object):
             self.filterarray = self.fppsed.filternames
             
     def genspec(self,pars,outwave=None,verbose=False,modpoly=False,
-                normalize=False,logR=None,dist=None):
+                normalize=False,logR=None,dist=None,Y=None,alpha_mlt=None):
         """
         Predict a spectrum on outwave.
 
         pars : [Teff, logg, FeH, aFe, vrad, vrot, vmic, inst_R, pc0, pc1, ...]
             or, for NNs with Av/Rv inputs (MLP_v*, FlxEm*),
             [Teff, logg, FeH, aFe, vrad, vrot, vmic, inst_R, Av, Rv, pc0, pc1, ...]
+            The layout does not depend on the labels the NN was trained on.
+
+        Y, alpha_mlt : helium mass fraction and mixing length, for NNs
+            trained on them (CWC v3.0; self.specextrapars lists the ones
+            the loaded NN takes). When None, alpha_mlt = 2.03 and Y follows
+            from FeH and aFe through the enrichment law dY/dZ = 1.32 with
+            Y = 0.2735 at solar composition (specNN.default_helium). A NN
+            that was not trained on them ignores them, as the CWC v2.0 NNs
+            ignore vmic.
 
         For FlxEm NNs the model is F_lambda in erg/s/cm^2/A, reddened by Av, Rv.
         By default this is the surface flux of the star.
@@ -122,6 +193,10 @@ class GenMod(object):
 
             indict['av']     = av
             indict['rv']     = rv
+
+            # labels only some NNs take; None gives the default in getspec
+            indict['Y'] = Y
+            indict['alpha_mlt'] = alpha_mlt
 
         else:
             radvel = pars[4]

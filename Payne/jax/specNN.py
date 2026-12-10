@@ -5,7 +5,7 @@ from flax import nnx
 
 import warnings
 import h5py
-import time,sys,os,glob
+import time,sys,os,glob,re
 from datetime import datetime
 
 def _exists(h5, path: str) -> bool:
@@ -80,9 +80,21 @@ def _layernorm_last(x, gamma, beta, eps=1e-5):
     return xhat * gamma + beta
 
     
-# FlxEm ("flux emulator", cwcflux) spectral networks.  nntype 'FlxEm_v<N>'
-# requires file version N; 'FlxEm' (or the alias 'FluxEmulator') accepts
-# whichever version the file declares in meta/nn_version.
+# FlxEm ("flux emulator", cwcflux) spectral networks.
+#
+# A spectral model is identified by three tags:
+#   nntype     : the architecture, 'FlxEm'
+#   cwcversion : the CWC grid the model was trained on, e.g. 'v3.0'
+#   nnversion  : the training run for that grid and setup, e.g. 'v1'
+# and its file is named cwc_{cwcversion}_{nntype}_{setup}_{nnversion}.h5,
+# e.g. cwc_v3.0_FlxEm_APOGEE_R25000_15100-17000_v1.h5 (the same scheme as
+# the photometric NNs in predictsed.py).  Older files are named
+# cwc_{cwcversion}_{setup}_FlxEm_v1.h5.
+#
+# Separate from these tags, each file stores the forward-pass / file-layout
+# contract a loader has to implement in meta/nn_version.  nntype 'FlxEm'
+# (or the alias 'FluxEmulator') accepts any supported layout; the older
+# spelling 'FlxEm_v<N>' requires layout N.
 FLXEM_VERSIONS = (1,)
 
 
@@ -95,19 +107,175 @@ def flxem_requested_version(nntype):
     return False
 
 
+# Caller name of each input label -> the names used for it in the NN files.
+SPEC_LABEL_ALIASES = {
+    'teff': ('teff',),
+    'logt': ('logt', 'logteff', 'log10teff'),
+    'logg': ('logg',),
+    'feh':  ('feh', '[fe/h]'),
+    'afe':  ('afe', 'alpha', '[a/fe]', '[alpha/fe]'),
+    'vmic': ('vmic', 'vt', 'vturb', 'vmic_turb', 'v_micro', 'micro',
+             'microturbulence', 'v_turb'),
+    'y':    ('y', 'yhe', 'helium'),
+    'mlt':  ('mlt', 'alpha_mlt', 'amlt', 'alphamlt'),
+    'av':   ('av',),
+    'rv':   ('rv',),
+}
+
+# The caller's input vector is
+#     [Teff, logg, feh, afe, vmic, <extra labels>, Av, Rv]
+# where the extra labels are the stellar labels in the file's label_i that
+# are not one of the first five, in file order (none for the CWC v2.0
+# models, [y, mlt] for CWC v3.0).
+SPEC_BASE_PARS = ('teff', 'logg', 'feh', 'afe', 'vmic')
+
+# Name under which a caller gives each extra label (getspec and genspec
+# keywords, GenMod.specextrapars).
+SPEC_LABEL_KWARGS = {'y': 'Y', 'mlt': 'alpha_mlt'}
+
+# Values used for the labels a caller does not give.  Helium has no fixed
+# default: it follows from [Fe/H] and [a/Fe], see default_helium.
+ALPHA_MLT_DEFAULT = 2.03            # MIST v2 solar-calibrated mixing length
+SPEC_LABEL_DEFAULTS = {
+    'teff': 5770.0, 'logg': 4.44, 'feh': 0.0, 'afe': 0.0, 'vmic': 1.0,
+    'mlt': ALPHA_MLT_DEFAULT, 'av': 0.0, 'rv': 3.1,
+}
+
+# Default helium: the enrichment law Y = Y_P + (dY/dZ) Z of the isochrones,
+# dY/dZ = 1.32, anchored so that Y = Y_SOLAR at [Fe/H] = [a/Fe] = 0.
+# Z follows from the composition of the CWC v3.0 grid, in which the mass
+# ratio of metals to hydrogen does not depend on Y:
+#     Z/X = 10^[Fe/H] (ZX_OTHER + ZX_ALPHA 10^[a/Fe])
+# (Bergemann+2025 solar abundances; alpha elements O, Ne, Mg, Si, S, Ar,
+# Ca, Ti; cwc atm/design/scripts/v3_sampling_prior.py).
+Y_SOLAR = 0.2735     # initial solar helium of the isochrones
+DYDZ = 1.32
+ZX_ALPHA = 1.4568099901e-02
+ZX_OTHER = 7.1564266883e-03
+
+
+def metals_to_hydrogen(feh, afe):
+    """Mass ratio Z/X of the CWC v3.0 composition at [Fe/H], [a/Fe]."""
+    return 10.0**feh * (ZX_OTHER + ZX_ALPHA * 10.0**afe)
+
+
+def default_helium(feh, afe, y_solar=Y_SOLAR, dydz=DYDZ):
+    """
+    Helium mass fraction Y at [Fe/H], [a/Fe] from the enrichment law
+    Y = Y_P + dydz * Z, with Y_P set by Y = y_solar at [Fe/H] = [a/Fe] = 0.
+    Solves X + Y + Z = 1 with Z = (Z/X) X.  Works on JAX values.
+
+    With the defaults Y_P = 0.2531, and Y runs from 0.253 at [Fe/H] = -3
+    to 0.312 at [Fe/H] = +0.5 ([a/Fe] = 0).
+    """
+    r_sun = ZX_OTHER + ZX_ALPHA
+    y_p = y_solar - dydz * r_sun * (1.0 - y_solar) / (1.0 + r_sun)
+    r = metals_to_hydrogen(feh, afe)
+    x = (1.0 - y_p) / (1.0 + r * (1.0 + dydz))
+    return y_p + dydz * r * x
+
+
+def spec_label_name(label):
+    """Caller name ('teff', 'logt', 'logg', ..., 'y', 'mlt') of a file label."""
+    low = label.lower()
+    for name, aliases in SPEC_LABEL_ALIASES.items():
+        if low in aliases:
+            return name
+    raise KeyError(
+        f"Unrecognized input label '{label}' in the spectral NN file; "
+        f"known labels are {sorted(SPEC_LABEL_ALIASES)}")
+
+
+def spec_input_layout(label_i):
+    """
+    (inpars, extrapars) for a file with input labels label_i: the names of
+    the caller's input vector, in order, and the extra stellar labels in it.
+    """
+    names = [spec_label_name(l) for l in label_i]
+    known = SPEC_BASE_PARS + ('logt', 'av', 'rv')
+    extrapars = [n for n in names if n not in known]
+    return list(SPEC_BASE_PARS) + extrapars + ['av', 'rv'], extrapars
+
+
+_SPECNN_FILE_RE = (
+    # cwc_{cwcversion}_{nntype}_{setup}_{nnversion}.h5
+    re.compile(r'^cwc_(?P<cwcversion>v[^_]+)_(?P<nntype>FlxEm)_(?P<setup>.+)_(?P<nnversion>v[^_]+)\.h5$'),
+    # older: cwc_{cwcversion}_{setup}_{nntype}_{nnversion}.h5
+    re.compile(r'^cwc_(?P<cwcversion>v[^_]+)_(?P<setup>.+)_(?P<nntype>FlxEm)_(?P<nnversion>v[^_]+)\.h5$'),
+)
+
+
+def parse_specnn_filename(path):
+    """Tags in a spectral NN file name, {} if it does not follow the scheme."""
+    fname = os.path.basename(path)
+    for regex in _SPECNN_FILE_RE:
+        m = regex.match(fname)
+        if m is not None:
+            return m.groupdict()
+    return {}
+
+
+def find_specnn(nnpath, nntype='FlxEm', cwcversion=None, nnversion=None, setup=None):
+    """
+    Path of a spectral NN file.  nnpath is either the file itself or a
+    directory, in which case the file is looked up from the tags as
+    cwc_{cwcversion}_{nntype}_{setup}_{nnversion}.h5 (or the older
+    cwc_{cwcversion}_{setup}_{nntype}_{nnversion}.h5).  setup may be the
+    full setup name ('APOGEE_R25000_15100-17000') or its start ('APOGEE').
+    Tags that are not given match anything, but exactly one file has to match.
+    """
+    if nnpath is None:
+        raise IOError('... Must provide a path to the ANN model')
+    if os.path.isfile(nnpath):
+        return nnpath
+    if not os.path.isdir(nnpath):
+        raise FileNotFoundError(f'No spectral NN file or directory at {nnpath}')
+
+    family = 'FlxEm' if flxem_requested_version(nntype) is not False else nntype
+
+    def _match(tags, exact):
+        return (bool(tags)
+                and (tags['nntype'] == family)
+                and (cwcversion is None or tags['cwcversion'] == cwcversion)
+                and (nnversion is None or tags['nnversion'] == nnversion)
+                and (setup is None or tags['setup'] == setup
+                     or ((not exact) and tags['setup'].startswith(setup + '_'))))
+
+    allfiles = sorted(glob.glob(os.path.join(nnpath, 'cwc_*.h5')))
+    # a setup given in full wins over the setups that only start with it
+    flist = [f for f in allfiles if _match(parse_specnn_filename(f), True)]
+    if len(flist) == 0:
+        flist = [f for f in allfiles if _match(parse_specnn_filename(f), False)]
+
+    request = f'nntype={family}, cwcversion={cwcversion}, nnversion={nnversion}, setup={setup}'
+    if len(flist) == 0:
+        raise FileNotFoundError(f'No spectral NN file in {nnpath} for {request}')
+    if len(flist) > 1:
+        raise ValueError(
+            f'{len(flist)} spectral NN files in {nnpath} match {request}; '
+            'give cwcversion, nnversion and setup to select one of:\n  '
+            + '\n  '.join(os.path.basename(f) for f in flist))
+    return flist[0]
+
+
 class Net(object):
-    def __init__(self, nnpath=None,nntype='MLP_v1',normed=False):
+    def __init__(self, nnpath=None,nntype='MLP_v1',normed=False,
+                 cwcversion=None,nnversion=None):
         self.normed = normed
+        self.nnpath = nnpath
+        # tags of the model: the ones asked for here, replaced in readNN by
+        # what the file says when it carries them
+        self.nntype = nntype
+        self.cwcversion = cwcversion
+        self.nnversion = nnversion
         self.readNN(nnpath=nnpath,nntype=nntype)
 
     def _build_input_spec_from_teff_order(self,x_in):
             """
-            Convert caller input order [Teff, logg, feh, afe, vmic, Av, Rv]
-            into the file's label_i order, including Teff→log10(Teff) if
-            the file expects 'logt' (or similar). Works for batch or 1D.
-
-            This is the spectral analogue of `_build_input_from_teff_order`,
-            but with vmic included.
+            Convert the caller's input vector, in the order self.inpars
+            ([Teff, logg, feh, afe, vmic, <extra labels>, Av, Rv]), into the
+            file's label_i order, including Teff→log10(Teff) if the file
+            expects 'logt' (or similar). Works for batch or 1D.
             """
             import jax.numpy as jnp
 
@@ -119,47 +287,15 @@ class Net(object):
                 x = x_in
                 squeeze = False
 
-            if x.shape[-1] != 7:
+            if x.shape[-1] != len(self.inpars):
                 raise ValueError(
-                    f"_build_input_spec_from_teff_order expects 7 inputs "
-                    f"[Teff, logg, feh, afe, vmic, Av, Rv], got shape {x.shape}"
+                    f"this spectral NN expects {len(self.inpars)} inputs "
+                    f"{self.inpars}, got shape {x.shape}"
                 )
 
-            Teff = x[:, 0]
-            logg = x[:, 1]
-            feh  = x[:, 2]
-            afe  = x[:, 3]
-            vmic = x[:, 4]
-            Av   = x[:, 5]
-            Rv   = x[:, 6]
-
-            li_low = [s.lower() for s in self.label_i]
-            cols = []
-            for nm in li_low:
-                if nm in ('teff',):
-                    cols.append(Teff)
-                elif nm in ('logt','logteff','log10teff'):
-                    cols.append(jnp.log10(Teff))
-                elif nm == 'logg':
-                    cols.append(logg)
-                elif nm in ('feh','[fe/h]'):
-                    cols.append(feh)
-                elif nm in ('afe','alpha','[a/fe]','[alpha/fe]'):
-                    cols.append(afe)
-                elif nm in (
-                    'vmic', 'vt', 'vturb', 'vmic_turb',
-                    'v_micro', 'micro', 'microturbulence', 'v_turb'
-                ):
-                    cols.append(vmic)
-                elif nm == 'av':
-                    cols.append(Av)
-                elif nm == 'rv':
-                    cols.append(Rv)
-                else:
-                    raise KeyError(
-                        f"Unrecognized input label '{nm}' in file; "
-                        f"cannot map from [Teff,logg,feh,afe,vmic,Av,Rv]."
-                    )
+            vals = {nm: x[:, ii] for ii, nm in enumerate(self.inpars)}
+            vals['logt'] = jnp.log10(vals['teff'])
+            cols = [vals[spec_label_name(nm)] for nm in self.label_i]
 
             X = jnp.stack(cols, axis=-1)
             return X[0] if squeeze else X
@@ -170,6 +306,9 @@ class Net(object):
 
         self.label_i = [x.decode('utf-8') for x in nnh5['label_i'][()]]
         self.label_o = [x.decode('utf-8') for x in nnh5['label_o'][()]]
+
+        # the caller's input vector follows from the labels in the file
+        self.inpars, self.extrapars = spec_input_layout(self.label_i)
 
         self.resolution = nnh5["meta"].attrs.get('resolution', None)
         self.pixels_per_resel = nnh5["meta"].attrs.get('pixels_per_resel', None)
@@ -182,8 +321,8 @@ class Net(object):
             self.wavelengths_A = None
 
         # ===== FlxEm loader (fluxed CWC emulators, cwcflux) =====
-        # Its inputs are only the stellar labels; vmic is fixed in the grid
-        # and dust is applied analytically, so skip the vmic/Av/Rv lookups.
+        # Its inputs are only the stellar labels (which ones is read from
+        # label_i) and dust is applied analytically, so skip the Av/Rv lookups.
         flxem_req = flxem_requested_version(nntype)
         if flxem_req is not False:
             self._read_flux_emulator(nnh5, flxem_req)
@@ -401,7 +540,10 @@ class Net(object):
             z = toK( [Linear -> SiLU -> LayerNorm -> FiLM(theta)] x N  (x) )
 
         with x = (theta - x_mu) / x_sd, theta in label_i order
-        (logt, logg, feh, afe), FiLM: h <- (1 + gamma(x)) * h + beta(x),
+        ((logt, logg, feh, afe) for the CWC v2.0 models and
+        (logt, logg, feh, afe, vmic, y, mlt) for CWC v3.0; the number of
+        inputs and the layer widths are taken from the file),
+        FiLM: h <- (1 + gamma(x)) * h + beta(x),
         B a fixed PCA basis, and s_bol = 4 log Teff + log10(sigma/4pi).
         Dust is applied exactly per pixel with the G23 coefficients stored in
         /extinction (A(lam)/A(V) = a + b (1/Rv - 1/3.1)).
@@ -417,6 +559,19 @@ class Net(object):
             raise NotImplementedError(
                 f"FlxEm v{version} not supported by this Payne (have {FLXEM_VERSIONS})")
         self.flxem_version = version
+
+        # nntype / cwcversion / nnversion of the model: from the file's
+        # metadata, else from its name; a tag the caller asked for has to agree
+        ftags = parse_specnn_filename(self.nnpath)
+        asked = {'cwcversion': self.cwcversion, 'nnversion': self.nnversion}
+        self.nntype = str(meta.get('nntype', meta.get('nn_family', 'FlxEm')))
+        for tag in ('cwcversion', 'nnversion'):
+            found = meta.get(tag, ftags.get(tag, None))
+            found = None if found is None else str(found)
+            if (asked[tag] is not None) and (found is not None) and (asked[tag] != found):
+                raise ValueError(
+                    f"{tag}='{asked[tag]}' requested but {self.nnpath} is {tag}='{found}'")
+            setattr(self, tag, found if found is not None else asked[tag])
         mode = str(meta['mode'])
         film = str(meta['film'])
         n_layers = len(json.loads(meta['hidden']))
@@ -433,6 +588,7 @@ class Net(object):
         self.D_in = len(self.label_i)
         self.D_out = len(self.label_o)
         self.flux_meta = {k: meta[k] for k in meta.keys()}
+        self.input_ranges = json.loads(meta['input_ranges']) if 'input_ranges' in meta else {}
 
         def lin(name, h):
             return h @ P[name + '.weight'].T + P[name + '.bias']
@@ -462,8 +618,10 @@ class Net(object):
         """
         Evaluate a FlxEm model.
 
-        x : [Teff, logg, FeH, aFe, vmic, Av, Rv] or a (B, 7) batch.
-            vmic is ignored (fixed at 2 km/s in the CWC v2.0 grid).
+        x : the labels in the order self.inpars, or a batch of them:
+            [Teff, logg, FeH, aFe, vmic, Av, Rv] for the CWC v2.0 models
+            (vmic is ignored, it is fixed at 2 km/s in that grid) and
+            [Teff, logg, FeH, aFe, vmic, Y, alpha_mlt, Av, Rv] for CWC v3.0.
         Returns log10 H_nu (reddened by Av, Rv), shape (L,) or (B, L).
         """
         x_i = jnp.asarray(x, dtype=jnp.float32)
@@ -471,7 +629,7 @@ class Net(object):
         xb = x_i[None, :] if single else x_i
         X = self._build_input_spec_from_teff_order(xb)      # (B, D_in), label_i order
         y = self._flux_intrinsic(X)
-        av, rv = xb[:, 5:6], xb[:, 6:7]
+        av, rv = xb[:, -2:-1], xb[:, -1:]      # always the last two inputs
         y = y - 0.4 * av * (self._ext_a + self._ext_b * (1.0 / rv - 1.0 / 3.1))
         return y[0] if single else y
 
@@ -534,21 +692,32 @@ class Net(object):
 
 class modpred(object):
     """docstring for modpred"""
-    def __init__(self, nnpath=None, nntype='MLP_v0', norm=True):
+    def __init__(self, nnpath=None, nntype='MLP_v0', norm=True,
+                 cwcversion=None, nnversion=None, setup=None):
         super(modpred, self).__init__()
-        
-        if nnpath != None:
-            self.nnpath = nnpath
-        else:
-            raise IOError('... Must provide a path to the ANN model')
+
+        # nnpath is the NN file, or a directory to search with the tags
+        self.nnpath = find_specnn(
+            nnpath, nntype=nntype, cwcversion=cwcversion,
+            nnversion=nnversion, setup=setup)
 
         self.normed = norm
 
-        self.anns = Net(nnpath=self.nnpath,nntype=nntype,normed=self.normed)
+        self.anns = Net(nnpath=self.nnpath,nntype=nntype,normed=self.normed,
+                        cwcversion=cwcversion,nnversion=nnversion)
         self.inlabels   = self.anns.label_i
         self.outlabels  = self.anns.label_o
         self.wavelength = self.anns.wavelengths_A
         self.resolution = self.anns.resolution
+
+        # layout of the input vector of pred / predspec
+        self.inpars     = self.anns.inpars
+        self.extrapars  = self.anns.extrapars
+
+        # tags that identify the model
+        self.nntype     = self.anns.nntype
+        self.cwcversion = self.anns.cwcversion
+        self.nnversion  = self.anns.nnversion
 
     def pred(self,inpars):
         # model is in F_nu, convert to F_lambda
@@ -559,7 +728,8 @@ class modpred(object):
     
     def predspec(self, pars):
         """
-        pars: [Teff, logg, feh, afe, vmic, Av, Rv]
+        pars: the labels in the order self.inpars,
+              [Teff, logg, feh, afe, vmic, <extra labels>, Av, Rv]
         """
 
         if isinstance(pars,list):

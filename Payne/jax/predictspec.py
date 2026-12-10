@@ -305,16 +305,35 @@ class PayneSpecPredict(object):
           return outspec
 
 class PayneSpecPredictNew(object):
-     def __init__(self, nnpath=None, nntype='MLP_v1', norm=False):
-          self.nnpath = nnpath
-          self.nntype = nntype
+     def __init__(self, nnpath=None, nntype='MLP_v1', norm=False,
+                  cwcversion=None, nnversion=None, setup=None):
+          """
+          nnpath is the NN file, or a directory in which the file is looked
+          up from nntype, cwcversion, nnversion and setup (see
+          specNN.find_specnn). With a file, cwcversion and nnversion are
+          optional and are checked against the file when given.
+          """
           self.norm = norm
-        
-          from .specNN import modpred
-          self.anns = modpred(nnpath=self.nnpath,nntype=self.nntype,norm=self.norm)
-          
+
+          from .specNN import modpred, SPEC_LABEL_DEFAULTS
+          self.anns = modpred(nnpath=nnpath,nntype=nntype,norm=self.norm,
+               cwcversion=cwcversion,nnversion=nnversion,setup=setup)
+          self.nnpath = self.anns.nnpath
+
+          # tags that identify the model
+          self.nntype = nntype
+          self.cwcversion = self.anns.cwcversion
+          self.nnversion = self.anns.nnversion
+
           # labels for the spectral NN
           self.modpars = self.anns.inlabels
+
+          # input vector of the NN, [teff, logg, feh, afe, vmic, <extra
+          # labels>, av, rv]; the extra labels are set by the NN file
+          # (e.g. ['y', 'mlt'] for the CWC v3.0 models)
+          self.inpars = self.anns.inpars
+          self.extrapars = self.anns.extrapars
+          self.labeldefaults = dict(SPEC_LABEL_DEFAULTS)
 
           # Build a jitted “core” that closes over self.anns
           self._spec_core = self._build_spec_core(self.anns)
@@ -429,18 +448,27 @@ class PayneSpecPredictNew(object):
           else:
                self.inputdict['inst_R'] = 0.0
     
+          # extra labels of this NN (y, mlt for CWC v3.0), given as 'Y' and
+          # 'alpha_mlt' (or by label name). When not given, or None,
+          # alpha_mlt is 2.03 and Y follows from [Fe/H] and [a/Fe] through
+          # the enrichment law of specNN.default_helium.
+          from .specNN import SPEC_LABEL_ALIASES, SPEC_LABEL_KWARGS, default_helium
+          for kk in self.extrapars:
+               value = None
+               for alias in (SPEC_LABEL_KWARGS.get(kk,kk),) + SPEC_LABEL_ALIASES[kk]:
+                    if kwargs.get(alias,None) is not None:
+                         value = kwargs[alias]
+                         break
+               if value is None:
+                    if kk == 'y':
+                         value = default_helium(self.inputdict['feh'],self.inputdict['afe'])
+                    else:
+                         value = self.labeldefaults[kk]
+               self.inputdict[kk] = value
+
           outwave = kwargs.get('outwave', None)
-    
-          pars = [
-               self.inputdict['teff'],
-               self.inputdict['logg'],
-               self.inputdict['feh'],
-               self.inputdict['afe'],
-               self.inputdict['vmic'],
-               self.inputdict['av'],
-               self.inputdict['rv'],
-               ]
-          pars = np.asarray(pars, dtype=np.float32)
+
+          pars = np.stack([np.asarray(self.inputdict[kk], dtype=np.float32) for kk in self.inpars])
           
           if self.verbose:
                print('Input labels for spectrum prediction:')
