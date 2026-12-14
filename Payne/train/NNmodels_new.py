@@ -62,9 +62,14 @@ class MLP_v1(nn.Module):
 # behavior between the stellar SED and the extinction curve.
 
 class MLP_v2(nn.Module):
-    def __init__(self, D_in, H1, H2, H3, D_out, d_phys=4, d_full=6):
+    def __init__(self, D_in, H1, H2, H3, D_out, d_phys=None, d_full=6):
         super().__init__()
-        # stellar head f0: takes only the 4 physical inputs
+        # number of stellar labels: the inputs are [stellar..., Av, Rv], so
+        # D_in - 2 (4 for [logt, logg, feh, afe]; 7 for the CWC v3.0 labels)
+        if d_phys is None:
+            d_phys = D_in - 2
+        self.d_phys = d_phys
+        # stellar head f0: takes only the d_phys stellar inputs
         self.f0 = nn.Sequential(OrderedDict([
             ('lin1', nn.Linear(d_phys, H1)),
             ('af1', nn.SiLU()),
@@ -115,9 +120,10 @@ class MLP_v2(nn.Module):
         ]))
     def forward(self, x, return_khat: bool = False):
         # parse inputs
-        x_phys = x[:, :4]      # [logt, logg, feh, afe]
-        av     = x[:, 4]     # [Av]
-        rv     = x[:, 5]     # [Rv]
+        d = self.d_phys
+        x_phys = x[:, :d]      # stellar labels, e.g. [logt, logg, feh, afe]
+        av     = x[:, d]       # [Av]
+        rv     = x[:, d + 1]   # [Rv]
 
         # compute 3 heads
         bc0    = self.f0(x_phys)

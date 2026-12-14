@@ -167,6 +167,9 @@ class TrainMod(object):
 
         # --- reproducible data split seed ---
         self.split_seed = kwargs.get('split_seed', 1337)
+        # optional external split: {'train','valid','test'} arrays of model_index
+        # (row numbers in modpath); overrides the seeded random split
+        self.split = kwargs.get('split', None)
 
         # ---- logging / plotting
         self.logplot   = kwargs.get('logplot', True)
@@ -429,7 +432,7 @@ class TrainMod(object):
             verbose=self.verbose,
         )
         # The training dataset defines the split and the training normalisation
-        train_ds = ReadPhotBands(type='train', extinction_mode="sample", **common)
+        train_ds = ReadPhotBands(type='train', extinction_mode="sample", split=self.split, **common)
         split = train_ds.split_indices                   # {'train','valid','test'} of model_index values
         train_norms = dict(train_ds.normfactor)          # {label: (mean, std)}
 
