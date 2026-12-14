@@ -244,6 +244,16 @@ class TrainMod(object):
         # also write the final-epoch weights to <output>_last.h5
         self.save_last = bool(kwargs.get('save_last', False))
 
+        # Starting value of the extinction lane.  None (default): the model's own
+        # init (k_hat = softplus(0) = 0.69 in normalised units for MLP_v2).
+        # 'data': set khat.linout.bias so k_hat starts at the training-set median
+        # coefficient of each band.  Bands with small coefficients (e.g. WISE)
+        # otherwise take a large first step with Av up to ~80 and can land in the
+        # flat tail of the softplus, where k_hat = 0 and has no gradient.
+        self.khat_init = kwargs.get('khat_init', None)
+        if self.khat_init not in (None, 'data'):
+            raise ValueError(f"khat_init must be None or 'data' (got {self.khat_init!r})")
+
         print(f'... Early Stopping: {self.early_stopping}, {self.early_stopping_patience}, {self.early_stopping_min_delta}')
 
         # if verbose
@@ -479,6 +489,20 @@ class TrainMod(object):
         n_train = len(train_ds.rows)
         n_valid = valid_X.shape[0]
         print(f"... ReadPhotBands sizes: train={n_train} stars  valid={n_valid}")
+
+        if (self.khat_init == 'data') and (self.restartfile is None) and hasattr(_unwrap(model), 'khat') \
+                and self.raw_extinction_inputs and ('av' in self.label_i):
+            # normalised k of each training star at Av=1: y(Av=0) - y(Av=1)
+            with torch.no_grad():
+                rows_all = torch.arange(n_train, device=device)
+                rv_ref = torch.full((n_train,), float(self.zero_ext_anchor_rv), device=device)
+                y_0 = train_ds.batch(rows_all, torch.zeros(n_train, device=device), rv_ref)[1]
+                y_1 = train_ds.batch(rows_all, torch.ones(n_train, device=device), rv_ref)[1]
+                k_med = (y_0 - y_1).median(dim=0).values.clamp_min(1e-6)
+                linout = _unwrap(model).khat.linout
+                linout.bias.copy_(torch.log(torch.expm1(k_med)).to(linout.bias.dtype))   # inverse softplus
+            print(f"... khat_init='data': k_hat starts at the train median, normalised min/max = "
+                  f"{float(k_med.min()):.4g}/{float(k_med.max()):.4g}")
 
         use_anchor = False
         if self.zero_ext_anchor_weight > 0.0:
