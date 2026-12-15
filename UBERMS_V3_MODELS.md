@@ -1,10 +1,12 @@
-# ThePayne changes for the CWC v3.0 spectral models: what uberMS needs to know
+# ThePayne changes for the CWC v3.0 models: what uberMS needs to know
 
-Written 2026-12-10. ThePayne's JAX spectral code (`Payne/jax/specNN.py`,
-`predictspec.py`, `genmod.py`) now loads and evaluates the CWC v3.0 flux
-emulators. This document describes the interface as uberMS sees it. The
-changes are in the ThePayne working tree on top of `82a7fa0` and are not
-committed yet.
+Written 2026-12-10, photometry added 2026-12-15. ThePayne's JAX code now
+loads and evaluates the CWC v3.0 models: the flux emulators
+(`Payne/jax/specNN.py`, `predictspec.py`) and the photometric networks
+(`photANN_new.py`, `predictsed.py`), both through `genmod.py`. This
+document describes the interface as uberMS sees it. Sections 2 to 9 are
+about the spectral models, section 10 about the photometric ones. The
+changes are committed on ThePayne `master`.
 
 The models themselves (training ranges, accuracy, known limits) are
 described in `/Users/pcargile/Astro/ThePayne/cwc/ai/V3_MODELS_HANDOFF.md`.
@@ -23,6 +25,10 @@ described in `/Users/pcargile/Astro/ThePayne/cwc/ai/V3_MODELS_HANDOFF.md`.
   `cwcversion` and `nnversion`**, given to `_initspecnn` and `_initphotnn`.
 - **v2.0 files behave exactly as before.** The v2.0 APOGEE model gives
   bit-identical output before and after the change.
+- **The v3.0 photometric networks take Vmic, Y and α_MLT as well.**
+  `genphot` takes them as keywords with the same defaults. Its `pars`
+  vector is unchanged, so uberMS has to pass the sampled Vmic to `genphot`
+  for the spectrum and the photometry to use the same value (section 10).
 
 ## 2. What is different about the v3.0 models
 
@@ -233,3 +239,67 @@ All nine files have been run through `genspec`, found by their tags in the
 models directory. Each reproduces the cwcflux reference emulator on its
 training checkpoint to better than 7e-6 dex, and gives a finite spectrum
 through the smoothing and resampling path.
+
+## 10. Photometric models
+
+The v3.0 photometric networks are in `/Users/pcargile/Astro/cwc/phot/models/`
+as `cwc_v3.0_MLP_v2_<system>_v2.h5`, for nine systems: `decam`, `gaia`,
+`gaiadr3`, `panstarrs`, `roman_wfi`, `sdss`, `spherex`, `twomass`, `wise`.
+The architecture is still `MLP_v2`. Their inputs are
+`logt, logg, feh, afe, vmic, y, mlt, av, rv`; the v2.0 networks take
+`logt, logg, feh, afe, av, rv`. ThePayne reads the inputs from each file.
+
+```python
+GM._initphotnn(filterarray, nnpath=..., nntype='MLP_v2', cwcversion='v3.0', nnversion='v2')
+GM.genphot(pars, rvfree=False, vmic=None, Y=None, alpha_mlt=None)
+```
+
+`pars` is unchanged: `[Teff, logg, FeH, aFe, logR, Dist, Av]`, plus `Rv`
+with `rvfree`. The three new labels are keywords:
+
+| Keyword | Given | Not given (`None`) |
+|---|---|---|
+| `vmic` | used as is | 1.0 km/s, the value uberMS uses when Vmic is not sampled |
+| `alpha_mlt` | used as is | 2.03 |
+| `Y` | used as is | `default_helium(FeH, aFe)`, section 4 |
+
+- They work under `jax.jit` and are differentiable. A v2.0 network ignores
+  them, and its output is unchanged by this update.
+- `GM.photextrapars` lists the keywords the loaded networks respond to:
+  `['vmic', 'Y', 'alpha_mlt']` for v3.0, `[]` for v2.0.
+- `genphot_scaled`, `PayneSEDPredict.sed` and `modpred.getbc` take the same
+  three keywords.
+
+What uberMS has to do:
+
+1. **Pass Vmic to `genphot`.** For the spectrum Vmic is in `pars`; for the
+   photometry it is a keyword. Without it the photometry is predicted at
+   1 km/s whatever value the spectrum uses.
+2. **Pass `Y` and `alpha_mlt` to both `genspec` and `genphot`** when they
+   are fitted or fixed.
+3. **Give `nnversion`.** The models directory holds two v3.0 training runs
+   (`v1` and `v2`) for every system. Without `nnversion` ThePayne raises an
+   error that lists the files; before, it loaded one of them without
+   saying which. `GM.pnnversion` holds the run that was loaded.
+
+For a giant (5000 K, log g 3.0, [Fe/H] −0.5, [α/Fe] 0.2, A_V 0.3) the
+keywords change the magnitudes by:
+
+| Change | Largest change | Gaia G | Gaia BP | Gaia RP |
+|---|---|---|---|---|
+| Vmic 1 → 2 km/s | 0.092 mag (SDSS u) | −0.003 | +0.004 | −0.008 |
+| Y default (0.2623) → 0.35 | 0.006 mag (DECam u) | +0.001 | +0.001 | 0.000 |
+| α_MLT 2.03 → 1.5 | 0.005 mag (SDSS g) | +0.002 | +0.001 | +0.002 |
+
+Two differences from the v2.0 set:
+
+- `gaiadr3` is a new system with bands `gaia_g_dr3`, `gaia_bp_dr3` and
+  `gaia_rp_dr3`. The band names of the other systems are the same in both
+  grids.
+- The v2.0 photometric grid was computed at Vmic = 2 km/s. The v3.0
+  default is 1 km/s, so pass `vmic=2.0` when comparing v3.0 photometry
+  with v2.0.
+
+All nine `v2` files reproduce the PyTorch training model to better than
+1e-5 mag through `getbc`. On the held-out grid models at A_V = 0 the
+networks match the grid to 0.002–0.007 mag rms in the Gaia and WISE bands.

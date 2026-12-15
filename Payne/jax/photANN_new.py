@@ -5,8 +5,43 @@ from flax import nnx
 
 import warnings
 import h5py
-import time,sys,os,glob
+import time,sys,os,glob,re
 from datetime import datetime
+
+from .specNN import (spec_label_name, default_helium, SPEC_LABEL_DEFAULTS)
+
+# The caller's input vector is
+#     [Teff, logg, feh, afe, <extra labels>, Av, Rv]
+# where the extra labels are the stellar labels in the file's label_i that
+# are not one of the first four, in file order (none for the CWC v2.0
+# models, [vmic, y, mlt] for CWC v3.0).
+PHOT_BASE_PARS = ('teff', 'logg', 'feh', 'afe')
+
+# Name under which a caller gives each extra label (getbc, sed and genphot
+# keywords, GenMod.photextrapars).
+PHOT_LABEL_KWARGS = {'vmic': 'vmic', 'y': 'Y', 'mlt': 'alpha_mlt'}
+
+# Tags a file name carries: cwc_{cwcversion}_{nntype}_{system}_{nnversion}.h5
+_PHOTNN_FILE_RE = re.compile(
+    r'^cwc_(?P<cwcversion>v[^_]+)_(?P<nntype>MLP_v\d+)_(?P<system>.+)_(?P<nnversion>v[^_]+)\.h5$')
+
+
+def parse_photnn_filename(path):
+    """Tags in a photometric NN file name, {} if it does not follow the scheme."""
+    m = _PHOTNN_FILE_RE.match(os.path.basename(path))
+    return m.groupdict() if m is not None else {}
+
+
+def phot_input_layout(label_i):
+    """
+    (inpars, extrapars) for a file with input labels label_i: the names of
+    the caller's input vector, in order, and the extra stellar labels in it.
+    """
+    names = [spec_label_name(l) for l in label_i]
+    known = PHOT_BASE_PARS + ('logt', 'av', 'rv')
+    extrapars = [n for n in names if n not in known]
+    return list(PHOT_BASE_PARS) + extrapars + ['av', 'rv'], extrapars
+
 
 def _exists(h5, path: str) -> bool:
     try:
@@ -70,80 +105,66 @@ def _read_norms(nnh5, label_i, label_o):
 
 
 class Net(object):
-    def __init__(self, nnpath=None,nntype='MLP_v1',normed=True):
+    def __init__(self, nnpath=None,nntype='MLP_v1',normed=True,cwcversion=None,nnversion=None):
         self.normed = normed
-        self.readNN(nnpath=nnpath,nntype=nntype)
+        self.readNN(nnpath=nnpath,nntype=nntype,cwcversion=cwcversion,nnversion=nnversion)
 
     def _build_input_from_teff_order(self, x_in):
         """
-        Convert caller input order [Teff, logg, feh, afe, Av, Rv]
-        into the file's label_i order, including Teff→log10(Teff) if
-        the file expects 'logt' (or similar). Works for batch or 1D.
+        Convert the caller's input, in the order of self.inpars
+        ([Teff, logg, feh, afe, <extra labels>, Av, Rv]), into the file's
+        label_i order, with Teff -> log10(Teff) if the file expects
+        'logt'. Works for batch or 1D.
         """
-        import jax.numpy as jnp
-
-        # ensure batch dimension
-        if x_in.ndim == 1:
-            x = x_in[None, :]
-            squeeze = True
-        else:
-            x = x_in
-            squeeze = False
-
-        Teff = x[:, 0]
-        logg = x[:, 1]
-        feh  = x[:, 2]
-        afe  = x[:, 3]
-        Av   = x[:, 4]
-        Rv   = x[:, 5]
-
-        # build by file-declared input labels
-        li_low = [s.lower() for s in self.label_i]
+        if x_in.shape[-1] != len(self.inpars):
+            raise ValueError(
+                f"photometric NN takes {len(self.inpars)} inputs {self.inpars}; "
+                f"got {x_in.shape[-1]}")
         cols = []
-        for nm in li_low:
-            if nm in ('teff',):
-                cols.append(Teff)
-            elif nm in ('logt','logteff','log10teff'):
-                cols.append(jnp.log10(Teff))
-            elif nm == 'logg':
-                cols.append(logg)
-            elif nm in ('feh','[fe/h]'):
-                cols.append(feh)
-            elif nm in ('afe','alpha','[a/fe]','[alpha/fe]'):
-                cols.append(afe)
-            elif nm == 'av':
-                cols.append(Av)
-            elif nm == 'rv':
-                cols.append(Rv)
+        for nm in self._label_names:
+            if nm == 'logt':
+                cols.append(jnp.log10(x_in[..., self.inpars.index('teff')]))
             else:
-                raise KeyError(f"Unrecognized input label '{nm}' in file; "
-                            f"cannot map from [Teff,logg,feh,afe,Av,Rv].")
-        X = jnp.stack(cols, axis=-1)
-        return X[0] if squeeze else X
+                cols.append(x_in[..., self.inpars.index(nm)])
+        return jnp.stack(cols, axis=-1)
 
-    def readNN(self,nnpath=None,nntype='MLP_v1'):
+    def readNN(self,nnpath=None,nntype='MLP_v1',cwcversion=None,nnversion=None):
         # read in normalization info
         nnh5 = h5py.File(nnpath,'r')
 
         self.label_i = [x.decode('utf-8') for x in nnh5['label_i'][()]]
         self.label_o = [x.decode('utf-8') for x in nnh5['label_o'][()]]
 
-        # --- index map by name (lowercased contains) ---
-        li_low = [s.lower() for s in self.label_i]
-        def _find(*cands):
-            for c in cands:
-                if c in li_low:
-                    return li_low.index(c)
-            raise KeyError(f"Missing any of {cands} in label_i: {self.label_i}")
+        # caller name of each file label, and the caller's input layout
+        self._label_names = [spec_label_name(l) for l in self.label_i]
+        self.inpars, self.extrapars = phot_input_layout(self.label_i)
+        for nm in ('logg', 'feh', 'afe', 'av', 'rv'):
+            if nm not in self._label_names:
+                raise KeyError(f"Missing '{nm}' in label_i: {self.label_i}")
+        if not (('logt' in self._label_names) ^ ('teff' in self._label_names)):
+            raise KeyError(f"Need one of 'logt', 'teff' in label_i: {self.label_i}")
 
-        self._i_logt_or_teff = _find('logt','logteff','log10teff','teff')
-        self._i_logg = _find('logg')
-        self._i_feh  = _find('feh','[fe/h]')
-        self._i_afe  = _find('afe','alpha','[a/fe]','[alpha/fe]')
-        self._i_av   = _find('av')
-        self._i_rv   = _find('rv')
-        # phys is 4-tuple in this order:
-        self._i_phys = (self._i_logt_or_teff, self._i_logg, self._i_feh, self._i_afe)
+        self._i_av = self._label_names.index('av')
+        self._i_rv = self._label_names.index('rv')
+        # the stellar labels, in file order
+        self._i_phys = tuple(
+            ii for ii, nm in enumerate(self._label_names) if nm not in ('av', 'rv'))
+
+        # tags of the model: /meta where it has them, else the file name
+        self.meta = {}
+        if _exists(nnh5, 'meta'):
+            self.meta = {
+                k: (v.decode() if isinstance(v, bytes) else v)
+                for k, v in nnh5['meta'].attrs.items()}
+        ftags = parse_photnn_filename(nnpath)
+        self.nntype = nntype
+        self.cwcversion = self.meta.get('cwcversion', ftags.get('cwcversion'))
+        self.nnversion = self.meta.get('nnversion', ftags.get('nnversion'))
+        for tag, want in (('cwcversion', cwcversion), ('nnversion', nnversion)):
+            have = getattr(self, tag)
+            if (want is not None) and (have is not None) and (want != have):
+                raise ValueError(
+                    f"{nnpath} has {tag}={have}, but {tag}={want} was requested")
 
         if self.normed:
             self.norm_i, self.norm_o = _read_norms(nnh5, self.label_i, self.label_o)
@@ -335,7 +356,8 @@ class Net(object):
             Wr2   = to32(_rp('model/resid.lin2.weight')).T
 
             # Dimensions (safety)
-            d_phys = 4
+            # number of stellar labels: 4 for CWC v2.0, 7 for CWC v3.0
+            d_phys = len(self._i_phys)
             D_in   = self.D_in
             D_out  = self.D_out
             if W1.shape[0] != d_phys:
@@ -387,7 +409,7 @@ class Net(object):
                     x_file_norm = x_file_norm[None, :]
 
                 # slices (already in file input order)
-                phys = x_file_norm[:, jnp.array(self._i_phys)]            # (B,4)
+                phys = x_file_norm[:, jnp.array(self._i_phys)]            # (B,d_phys)
                 Av   = x_file_norm[:, self._i_av:self._i_av+1]            # (B,1)
                 Rv   = x_file_norm[:, self._i_rv:self._i_rv+1]            # (B,1)
 
@@ -453,14 +475,16 @@ class Net(object):
 
     def evalMLP_v2(self, x):
         """
-        x: [Teff, logg, FeH, aFe, Av, Rv] or (B,6)
+        x: the labels in self.inpars order, 1D or (B, n):
+           [Teff, logg, FeH, aFe, Av, Rv] for CWC v2.0,
+           [Teff, logg, FeH, aFe, vmic, Y, alpha_mlt, Av, Rv] for CWC v3.0
         Returns denormalized BCs in label_o order, matching PyTorch MLP_v2.
         """
         x_i = jnp.asarray(x, dtype=jnp.float32)
         single = (x_i.ndim == 1)
 
         # 1) caller → file input order (Teff→log10 if needed)
-        x_for_file = self._build_input_from_teff_order(x_i)  # (6,) or (B,6) in label_i order
+        x_for_file = self._build_input_from_teff_order(x_i)  # label_i order
 
         # 2) normalize inputs with dict norms (label_i order)
         if self.normed:
@@ -486,8 +510,17 @@ class Net(object):
         return y_den if not (single and y_den.ndim == 2 and y_den.shape[0] == 1) else y_den[0]
     
 class modpred(object):
-    """docstring for modpred"""
-    def __init__(self, nnpath=None, nntype='MLP_v0', norm=True):
+    """
+    Bolometric corrections from one photometric NN file.
+
+    cwcversion, nnversion : optional; checked against the file when given.
+
+    Afterwards inpars is the full input vector the NN takes, and extrapars
+    the labels in it besides Teff, logg, feh, afe, Av, Rv ([] for CWC
+    v2.0, ['vmic', 'y', 'mlt'] for CWC v3.0).
+    """
+    def __init__(self, nnpath=None, nntype='MLP_v0', norm=True,
+                 cwcversion=None, nnversion=None):
         super(modpred, self).__init__()
         
         if nnpath != None:
@@ -497,19 +530,55 @@ class modpred(object):
 
         self.normed = norm
 
-        self.anns = Net(nnpath=self.nnpath,nntype=nntype,normed=self.normed)
+        self.anns = Net(nnpath=self.nnpath,nntype=nntype,normed=self.normed,
+                        cwcversion=cwcversion,nnversion=nnversion)
 
         self.modpararr = self.anns.label_o
+        self.inpars = self.anns.inpars
+        self.extrapars = self.anns.extrapars
+        self.nntype = self.anns.nntype
+        self.cwcversion = self.anns.cwcversion
+        self.nnversion = self.anns.nnversion
         
     def pred(self,inpars):
         return self.anns.eval(inpars)
-    
-    def getbc(self,pars):
-        if isinstance(pars,list):
-            pars = jnp.asarray(pars)
-        
+
+    def fullpars(self,pars,vmic=None,Y=None,alpha_mlt=None):
+        """
+        [Teff, logg, feh, afe, Av, Rv] (1D or (B,6)) -> the NN's input
+        vector, with the extra labels the NN takes put before Av. An extra
+        label that is None gets its default: vmic = 1 km/s, alpha_mlt =
+        2.03, and Y from feh and afe (specNN.default_helium).
+        """
+        given = {'vmic': vmic, 'y': Y, 'mlt': alpha_mlt}
+        extra = []
+        for kk in self.extrapars:
+            val = given.get(kk)
+            if val is None:
+                if kk == 'y':
+                    val = default_helium(pars[..., 2], pars[..., 3])
+                else:
+                    val = SPEC_LABEL_DEFAULTS[kk]
+            extra.append(jnp.broadcast_to(jnp.asarray(val, dtype=pars.dtype), pars.shape[:-1]))
+        return jnp.concatenate(
+            [pars[..., :4], jnp.stack(extra, axis=-1), pars[..., 4:]], axis=-1)
+
+    def getbc(self,pars,vmic=None,Y=None,alpha_mlt=None):
+        """
+        pars : [Teff, logg, feh, afe, Av, Rv], 1D or (B,6), for every NN.
+            A vector with all of self.inpars is used as is.
+        vmic, Y, alpha_mlt : the extra labels of the CWC v3.0 NNs, see
+            fullpars for the defaults. A NN that was not trained on them
+            ignores them.
+        """
+        if isinstance(pars,(list,tuple)):
+            pars = jnp.stack([jnp.asarray(x) for x in pars], axis=-1)
+
         # make copy of input array so that the code doesn't change inplace
         pars = jnp.copy(pars)
+
+        if (len(self.extrapars) > 0) and (pars.shape[-1] == 6):
+            pars = self.fullpars(pars,vmic=vmic,Y=Y,alpha_mlt=alpha_mlt)
         
         modpred = self.pred(pars)
         

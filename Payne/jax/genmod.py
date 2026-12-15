@@ -107,11 +107,16 @@ class GenMod(object):
         nnversion  : training run of the NNs, e.g. 'v5'
 
         These tags are separate from the ones given to _initspecnn.
-        Afterwards self.pNNtype, self.pcwcversion and self.pnnversion are
-        the tags of the loaded NNs.
+        Afterwards:
+
+        self.pNNtype, self.pcwcversion, self.pnnversion : tags of the NNs
+        self.photextrapars : labels the NNs take besides Teff, logg, FeH,
+            aFe, Av and Rv, as the genphot keywords that set them
+            (['vmic', 'Y', 'alpha_mlt'] for CWC v3.0, [] for CWC v2.0)
         """
         self.pcwcversion = None
         self.pnnversion = None
+        self.photextrapars = []
         self.filterarray = filterarray
         self.pNNtype = kwargs.get('nntype', kwargs.get('NNtype', "LinNet"))
 
@@ -133,11 +138,17 @@ class GenMod(object):
                 norm=kwargs.get('norm', True),
                 singlefile=kwargs.get('singlefile', None),
             )
+            # the training run found, when none was asked for
+            self.pnnversion = self.nnversion = self.fppsed.nnversion
+            # labels the NNs take beyond [Teff, logg, FeH, aFe, Av, Rv],
+            # read from the NN files; they are genphot keywords
+            self.photextrapars = list(self.fppsed.extrapars)
         else:
             raise IOError('NNtype not recognized')
 
         print(f"[ThePayne] Initialized photometric NN with:")
         print(f"[ThePayne] type: {self.pNNtype}, cwcversion: {self.pcwcversion}, nnversion: {self.pnnversion}")
+        print(f"[ThePayne] extra labels: {self.photextrapars}")
         print(f"[ThePayne] filters {self.filterarray}")
         print(f"[ThePayne] files: {self.fppsed.flist}")
 
@@ -260,7 +271,28 @@ class GenMod(object):
 
         return modwave_i,modflux_i
 
-    def genphot(self,pars,rvfree=False,verbose=False):
+    def _photextra(self,vmic,Y,alpha_mlt):
+        # keywords for the labels only some photometric NNs take
+        if len(self.photextrapars) == 0:
+            return {}
+        return {'vmic':vmic,'Y':Y,'alpha_mlt':alpha_mlt}
+
+    def genphot(self,pars,rvfree=False,verbose=False,
+                vmic=None,Y=None,alpha_mlt=None):
+        """
+        Predict the photometry.
+
+        pars : [Teff, logg, FeH, aFe, logR, Dist, Av] or, with rvfree,
+            [Teff, logg, FeH, aFe, logR, Dist, Av, Rv]
+            The layout does not depend on the labels the NNs were trained on.
+
+        vmic, Y, alpha_mlt : microturbulence, helium mass fraction and
+            mixing length, for NNs trained on them (CWC v3.0;
+            self.photextrapars lists the ones the loaded NNs take). When
+            None, vmic = 1 km/s, alpha_mlt = 2.03 and Y follows from FeH
+            and aFe as in genspec. NNs that were not trained on them
+            ignore them.
+        """
         # define parameters from pars array
         Teff = pars[0]
         logg = pars[1]
@@ -290,7 +322,7 @@ class GenMod(object):
         # create filter list and arrange photometry to this list
 
         # sed = self.ppsed.sed(filters=filterlist,**photpars)
-        sed = self.fppsed.sed(**photpars)
+        sed = self.fppsed.sed(**photpars,**self._photextra(vmic,Y,alpha_mlt))
 
         # old NN return list of BCs, newer models return dictionaries
         if isinstance(sed,dict):
@@ -300,7 +332,8 @@ class GenMod(object):
 
         return outdict
 
-    def genphot_scaled(self,pars,verbose=False):
+    def genphot_scaled(self,pars,verbose=False,
+                       vmic=None,Y=None,alpha_mlt=None):
         # define parameters from pars array
         Teff = pars[0]
         logg = pars[1]
@@ -323,7 +356,7 @@ class GenMod(object):
         photpars['rv']   = 3.1 #Rv
 
         # create filter list and arrange photometry to this list
-        sed = self.fppsed.sed(**photpars)
+        sed = self.fppsed.sed(**photpars,**self._photextra(vmic,Y,alpha_mlt))
 
         outdict = {ff_i:sed_i for sed_i,ff_i in zip(sed,self.filterarray)}
 
